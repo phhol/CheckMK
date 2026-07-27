@@ -1,23 +1,49 @@
-# APC RackPDU sensor check 2.0.0 source
+# APC RackPDU Temperature/Humidity Sensors 2.0.0
 
-This archive contains the recovered source for the APC RackPDU temperature sensor Checkmk extension.
+Checkmk 2.5 SNMP checks for external temperature and humidity sensors connected to APC Rack PDUs.
 
-## Credits
+## Attribution
 
-- Original plugin copyright: Marius Rieder, 2021
+- Original APC RackPDU sensor work: Marius Rieder
 - Community package maintenance: Philipp H.
-- Prepared with assistance from ChatGPT
+- Developed with assistance from ChatGPT
 
-## Included source
+## Included checks
 
-`src/local/lib/check_mk/base/plugins/agent_based/apc_rackpdu_sensor_temp.py`
+- `apc_rackpdu_sensor_temp`
+  - Temperature in degrees Celsius
+  - APC sensor status
+  - Device-configured high warning and maximum critical thresholds
+- `apc_rackpdu_sensor_humidity`
+  - Relative humidity in percent
+  - APC sensor status
+  - Device-configured low warning and minimum critical thresholds
 
-The plugin discovers APC RackPDU temperature sensors through SNMP and uses the warning and critical thresholds configured on the APC device.
+## Compatibility
 
-## Important
+- Checkmk 2.5
+- Check API v2
+- APC Rack PDU 2G devices exposing the `rPDU2SensorTempHumidity` PowerNet-MIB tables
 
-This source archive was reconstructed from the recoverable plugin source associated with the earlier package. No additional humidity source file was present in the available material. Verify the file list against the installed 2.0.0 MKP before publishing it as an exact byte-for-byte source release.
+## Install source manually
+
+Copy both Python files from:
+
+`src/local/lib/python3/cmk_addons/plugins/apc_rackpdu_sensors/agent_based/`
+
+to:
+
+`~/local/lib/python3/cmk_addons/plugins/apc_rackpdu_sensors/agent_based/`
+
+Then run:
+
+```bash
+python3 -m py_compile \
+  ~/local/lib/python3/cmk_addons/plugins/apc_rackpdu_sensors/agent_based/*.py
+cmk-validate-plugins
+cmk -R
+```
 
 ## License
 
-GNU General Public License version 2 or later, matching the original source header.
+GPL-2.0-only.
