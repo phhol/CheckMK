@@ -1,0 +1,2 @@
+# CheckMK
+CheckMK addons
