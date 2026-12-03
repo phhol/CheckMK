@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Christian Wirtz <doc@snowheaven.de>
+# License: GPL-2.0-only, see LICENSE in the repository root.
+"""
+mkp-cleanup - find and clean up outdated / duplicate Checkmk extension packages (MKPs)
+
+Scans the output of the site-local `mkp` command line tool for the two areas
+also shown in the Checkmk GUI under "Setup > Maintenance > Extension packages":
+
+  * "Enabled (inactive on this site)"  - packages that are enabled but not
+    actually active on this site (e.g. because they don't match the running
+    Checkmk version).
+  * "All packages (enabled or disabled)" - every installed package,
+    additionally checked for duplicate/superseded versions of the same
+    package, and optionally (--include-until-version-exceeded) for packages
+    past their stated "Until Version".
+
+It never touches the currently active, newest version of a package - only
+packages that are already inactive, superseded by a newer installed
+version, or (opt-in) past their stated "Until Version" are ever considered
+candidates.
+
+Must be run as the Checkmk site user (i.e. `mkp` must be reachable on PATH,
+$OMD_ROOT/$OMD_SITE must be set - e.g. via `omd su <site>` or
+`su - <site>`).
+
+See `mkp-cleanup --help` and the README for details and examples.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+
+try:
+    from cmk_addons.plugins.mkp_updates.lib import cli
+except ImportError:  # running from a source checkout: package/bin/ -> package/
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    from cmk_addons.plugins.mkp_updates.lib import cli
+from cmk_addons.plugins.mkp_updates.lib import selection as sel
+from cmk_addons.plugins.mkp_updates.lib.cli import Colors, confirm, log_line, print_table
+from cmk_addons.plugins.mkp_updates.lib.packages import (
+    STATE_ACTIVE,
+    STATE_DISABLED,
+    STATE_INACTIVE,
+    MkpError,
+    Package,
+    check_site_context,
+    fetch_packages,
+    find_mkp_binary,
+    get_current_cmk_version,
+    run_mkp,
+)
+from cmk_addons.plugins.mkp_updates.lib.versions import package_version_key, until_exceeded
+
+PROG = "mkp-cleanup"
+VERSION = cli.VERSION
+
+REASON_INACTIVE = "inactive-on-site"
+REASON_SUPERSEDED = "superseded-duplicate"
+REASON_UNTIL_EXCEEDED = "until-version-exceeded"
+REASON_REPLACED = "replaced-by-mkp_maintenance"
+
+# The former packages whose tools and plug-ins mkp_maintenance contains. Once it is
+# active, any version of them left on the site is a leftover of the migration.
+FORMER_PACKAGES = ("mkp_cleanup", "mkp_updates")
+
+
+def fetch_show(mkp_bin: str, name: str, version: str) -> str:
+    try:
+        return run_mkp(["show", name, version], mkp_bin)
+    except MkpError as exc:
+        return f"  (could not fetch details: {exc})"
+
+
+# --------------------------------------------------------------------------- #
+# classification
+# --------------------------------------------------------------------------- #
+
+def classify(
+    packages: list,
+    keep_latest: int,
+    current_version: str | None,
+    include_until_version_exceeded: bool = False,
+) -> None:
+    by_name: dict = {}
+    for pkg in packages:
+        by_name.setdefault(pkg.name, []).append(pkg)
+
+    replaced = any(p.name == "mkp_maintenance" and p.state == STATE_ACTIVE for p in packages)
+
+    for pkg in packages:
+        if pkg.state == STATE_INACTIVE:
+            pkg.reasons.append(REASON_INACTIVE)
+
+        if replaced and pkg.name in FORMER_PACKAGES:
+            pkg.reasons.append(REASON_REPLACED)
+
+        if include_until_version_exceeded and until_exceeded(pkg.until_version, current_version):
+            pkg.reasons.append(f"{REASON_UNTIL_EXCEEDED} ({pkg.until_version})")
+
+    for name, versions in by_name.items():
+        if len(versions) <= keep_latest:
+            continue
+        ordered = sorted(versions, key=lambda p: package_version_key(p.version), reverse=True)
+        for pkg in ordered[keep_latest:]:
+            newest = ordered[0].version
+            pkg.reasons.append(f"{REASON_SUPERSEDED} (newer version {newest} installed)")
+
+
+# --------------------------------------------------------------------------- #
+# selection
+# --------------------------------------------------------------------------- #
+
+def select_enabled_inactive(packages: list, pattern) -> list:
+    return [p for p in packages if p.state == STATE_INACTIVE and matches(p, pattern)]
+
+
+def select_all_candidates(packages: list, pattern) -> list:
+    return [p for p in packages if p.is_candidate and matches(p, pattern)]
+
+
+def matches(pkg: Package, pattern) -> bool:
+    """`pattern`: None (everything), a Selection, or a compiled regex searched in the name."""
+    if pattern is None:
+        return True
+    if isinstance(pattern, sel.Selection):
+        return (pattern.state_selected(pkg.state, sel.STATE_NAMES["all"])
+                and pattern.package_selected(pkg.name, pkg.author, pkg.download_url))
+    return bool(pattern.search(pkg.name))
+
+
+# --------------------------------------------------------------------------- #
+# output helpers
+# --------------------------------------------------------------------------- #
+
+def candidate_rows(candidates: list) -> list:
+    return [
+        (p.name, p.version, p.state, ", ".join(p.reasons))
+        for p in sorted(candidates, key=lambda p: (p.name, package_version_key(p.version)))
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# cleanup execution
+# --------------------------------------------------------------------------- #
+
+def do_cleanup(
+    candidates: list,
+    mkp_bin: str,
+    dry_run: bool,
+    purge: bool,
+    log_file: str,
+    colors: Colors,
+) -> tuple:
+    disabled, removed, failed, skipped = 0, 0, 0, 0
+    for pkg in candidates:
+        if pkg.state == STATE_ACTIVE:
+            # Defensive guard: classify() should never mark the sole active
+            # version as a candidate, but never act on it if it somehow is -
+            # regardless of --purge.
+            print(colors.yellow(f"  skipping {pkg.name} {pkg.version}: currently active, refusing to touch"))
+            skipped += 1
+            continue
+
+        actions = []
+        if pkg.state != STATE_DISABLED:
+            actions.append(("disable", [pkg.name, pkg.version]))
+        if purge:
+            actions.append(("remove", [pkg.name, pkg.version]))
+
+        if not actions:
+            # Already Disabled and no --purge: there is nothing left to do.
+            print(colors.dim(f"  {pkg.name} {pkg.version}: already disabled, nothing to do without --purge"))
+            log_line(log_file, f"SKIP (already disabled, no --purge) {pkg.name} {pkg.version}")
+            skipped += 1
+            continue
+
+        for verb, args in actions:
+            label = f"{verb} {pkg.name} {pkg.version} (was: {pkg.state}, reasons: {', '.join(pkg.reasons)})"
+            if dry_run:
+                print(colors.dim(f"  [dry-run] would {label}"))
+                log_line(log_file, f"[DRY-RUN] {verb} {pkg.name} {pkg.version} reasons={pkg.reasons}")
+                continue
+            try:
+                run_mkp([verb] + args, mkp_bin)
+                print(colors.green(f"  {verb} {pkg.name} {pkg.version}"))
+                log_line(log_file, f"{verb} {pkg.name} {pkg.version} reasons={pkg.reasons}")
+                if verb == "disable":
+                    disabled += 1
+                elif verb == "remove":
+                    removed += 1
+            except MkpError as exc:
+                print(colors.red(f"  FAILED to {verb} {pkg.name} {pkg.version}: {exc}"))
+                log_line(log_file, f"FAILED {verb} {pkg.name} {pkg.version}: {exc}")
+                failed += 1
+                break  # don't attempt remove if disable failed
+    return disabled, removed, failed, skipped
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+package selection: --include/--exclude match the whole package name (--filter
+anywhere in it), --author/--url anywhere in the value; regular expressions, or
+shell wildcards with --glob or a 'glob:' prefix. An exclude always wins.
+--state limits the candidates to versions in that state (default: all).
+--filter-file reads the same rules from a file (see mkp-update --help).
+
+examples:
+  # just look around, no changes
+  mkp-cleanup --list
+  mkp-cleanup --view --filter '^my_plugin$'
+
+  # only my own packages, without one of them
+  mkp-cleanup --list --glob -I 'checkmk_*' -x checkmk_tapo
+  mkp-cleanup --list --author 'Christian Wirtz'
+
+  # permanently remove only versions that are already disabled
+  mkp-cleanup --cleanup-all-packages --state disabled --purge --dry-run
+
+  # dry-run a cleanup of packages that are enabled but inactive on this site
+  mkp-cleanup --cleanup-enabled-inactive --dry-run
+
+  # actually disable duplicate/outdated packages across all packages,
+  # keeping the 2 newest versions of each, without confirmation prompt
+  mkp-cleanup --cleanup-all-packages --keep-latest 2 --yes
+
+  # disable AND permanently remove everything found in both areas
+  mkp-cleanup --cleanup-all --purge --yes
+
+  # use as a monitoring/cron gate (no changes, just exit code + one-liner)
+  mkp-cleanup --list --nagios
+""",
+    )
+
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--list", action="store_true", help="list outdated/duplicate MKP candidates (read-only)")
+    mode.add_argument("--view", action="store_true", help="show detailed `mkp show` info for each candidate (read-only)")
+    mode.add_argument("--cleanup-enabled-inactive", action="store_true",
+                       help='clean up the "Enabled (inactive on this site)" area only')
+    mode.add_argument("--cleanup-all-packages", action="store_true",
+                       help='clean up the "All packages (enabled or disabled)" area '
+                            '(inactive + superseded duplicates, plus until-version-exceeded '
+                            'if --include-until-version-exceeded is set)')
+    mode.add_argument("--cleanup-all", action="store_true",
+                       help="clean up both areas in one run (union of the two switches above)")
+
+    parser.add_argument("--filter", metavar="PATTERN", default=None,
+                         help="only consider packages whose name contains a match of this regex "
+                              "(e.g. '^my_plugin$' for an exact match; see also --include)")
+    sel.add_arguments(parser, update=False)
+    parser.add_argument("--keep-latest", type=int, default=1, metavar="N",
+                         help="number of newest versions to keep per package name "
+                              "when detecting duplicates (default: 1)")
+    parser.add_argument("--include-until-version-exceeded", action="store_true",
+                         help="also treat packages whose 'Until Version' has been exceeded as "
+                              "candidates (off by default: 'Until Version' is just a declaration "
+                              "by the package author, the package may still work fine)")
+    parser.add_argument("--dry-run", action="store_true",
+                         help="show what would be done without changing anything")
+    parser.add_argument("--purge", action="store_true",
+                         help="also permanently `mkp remove` candidates after disabling them "
+                              "(default: disable only, reversible via `mkp enable`)")
+    parser.add_argument("-y", "--yes", action="store_true",
+                         help="do not ask for confirmation before cleaning up")
+    parser.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    parser.add_argument("--nagios", action="store_true",
+                         help="Nagios/Checkmk-style OK/WARNING output + exit code; "
+                             "only valid together with --list or --view")
+    parser.add_argument("--log-file", metavar="PATH", default=None,
+                         help=f"append actions to this log file (default: {cli.default_log_path(PROG)})")
+    parser.add_argument("--no-color", action="store_true", help="disable colored output")
+    parser.add_argument("--skip-site-check", action="store_true",
+                         help="skip the check that this is run inside a Checkmk site shell "
+                              "(OMD_SITE/OMD_ROOT) - mainly for testing")
+    parser.add_argument("--version", action="version", version=f"{PROG} {VERSION}")
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.nagios and not (args.list or args.view):
+        parser.error("--nagios is only valid together with --list or --view (read-only modes)")
+    if args.nagios and args.json:
+        parser.error("--nagios and --json are mutually exclusive")
+    if args.keep_latest < 1:
+        parser.error("--keep-latest must be >= 1")
+
+    colors = Colors(enabled=(not args.no_color) and sys.stdout.isatty() and not args.json and not args.nagios)
+    log_file = args.log_file or cli.default_log_path(PROG)
+
+    filter_file = None if args.filter_file in (None, "-") else args.filter_file
+    try:
+        pattern = sel.build_selection(
+            includes=args.include, excludes=args.exclude, authors=args.author,
+            exclude_authors=args.exclude_author, urls=args.url, exclude_urls=args.exclude_url,
+            states=args.state, filter_file=filter_file, ignore_case=args.ignore_case, glob=args.glob)
+    except sel.SelectionError as exc:
+        parser.error(str(exc))
+    if args.filter:
+        try:
+            re.compile(args.filter)
+        except re.error as exc:
+            parser.error(f"invalid --filter regex: {exc}")
+        pattern.includes.append(sel.compile_pattern(
+            "re:" + args.filter, ignore_case=args.ignore_case, whole=False))
+
+    try:
+        check_site_context(args.skip_site_check)
+        mkp_bin = find_mkp_binary()
+        packages = fetch_packages(mkp_bin)
+        current_version = get_current_cmk_version()
+        classify(packages, args.keep_latest, current_version, args.include_until_version_exceeded)
+    except MkpError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    enabled_inactive = select_enabled_inactive(packages, pattern)
+    all_candidates = select_all_candidates(packages, pattern)
+    for inc in pattern.includes:
+        if not any(inc.matches(p.name) for p in packages):
+            print(f"warning: include pattern {inc.spec!r} matches no package", file=sys.stderr)
+
+    # --- read-only modes ---------------------------------------------------
+    if args.list or args.view:
+        if args.nagios:
+            return run_nagios(enabled_inactive, all_candidates)
+        if args.json:
+            return run_json(enabled_inactive, all_candidates, packages)
+        run_list_or_view(args, enabled_inactive, all_candidates, mkp_bin, colors, current_version)
+        return 0
+
+    # --- cleanup modes -------------------------------------------------------
+    areas = []
+    if args.cleanup_enabled_inactive or args.cleanup_all:
+        areas.append(("Enabled (inactive on this site)", enabled_inactive))
+    if args.cleanup_all_packages or args.cleanup_all:
+        areas.append(("All packages (enabled or disabled)", all_candidates))
+
+    seen = set()
+    to_clean = []
+    for _, candidates in areas:
+        for pkg in candidates:
+            if pkg.key not in seen:
+                seen.add(pkg.key)
+                to_clean.append(pkg)
+
+    print(colors.bold(f"{PROG}: found {len(to_clean)} candidate(s) across {len(areas)} area(s)"
+                       f"{' matching filter ' + repr(args.filter) if args.filter else ''}"))
+    for area_name, candidates in areas:
+        print(f"\n{colors.bold(area_name)}:")
+        print_table(["Name", "Version", "State", "Reason(s)"], candidate_rows(candidates))
+
+    if not to_clean:
+        print("\nnothing to do.")
+        return 0
+
+    action = "disable + remove (purge)" if args.purge else "disable"
+    print(f"\nplanned action: {colors.yellow(action)}"
+          f"{colors.dim(' [dry-run, no changes will be made]') if args.dry_run else ''}")
+
+    already_disabled = sum(1 for p in to_clean if p.state == STATE_DISABLED)
+    if not args.purge and already_disabled:
+        noun = "package is" if already_disabled == 1 else "packages are"
+        print(colors.yellow(
+            f"note: {already_disabled} of {len(to_clean)} {noun} already Disabled - "
+            f"'disable' is a no-op for those. Add --purge to actually remove them."
+        ))
+
+    if not args.dry_run and not args.yes:
+        if not confirm(f"Proceed to {action} {len(to_clean)} package(s)?"):
+            print("aborted.")
+            return 1
+
+    log_line(
+        log_file,
+        f"run: mode={'cleanup-all' if args.cleanup_all else ('cleanup-enabled-inactive' if args.cleanup_enabled_inactive else 'cleanup-all-packages')} "
+        f"filter={args.filter!r} keep_latest={args.keep_latest} purge={args.purge} "
+        f"include_until_version_exceeded={args.include_until_version_exceeded} "
+        f"dry_run={args.dry_run} candidates={len(to_clean)}",
+    )
+    disabled, removed, failed, skipped = do_cleanup(to_clean, mkp_bin, args.dry_run, args.purge, log_file, colors)
+
+    print(f"\n{colors.bold('summary')}: disabled={disabled} removed={removed} skipped={skipped} failed={failed}"
+          f"{' (dry-run)' if args.dry_run else ''}")
+    if skipped and not args.purge and not failed:
+        print(colors.dim("hint: re-run with --purge to permanently remove the already-disabled duplicates."))
+    return 0 if failed == 0 else 2
+
+
+def run_list_or_view(args, enabled_inactive, all_candidates, mkp_bin, colors, current_version) -> None:
+    print(colors.bold(f"{PROG} - current Checkmk version: {current_version or 'unknown'}"))
+    if args.filter:
+        print(colors.dim(f"filter: {args.filter!r} (case-{'insensitive' if args.ignore_case else 'sensitive'})"))
+
+    print(f"\n{colors.bold('Enabled (inactive on this site)')} ({len(enabled_inactive)} found):")
+    print_table(["Name", "Version", "State", "Reason(s)"], candidate_rows(enabled_inactive))
+
+    print(f"\n{colors.bold('All packages (enabled or disabled)')} - outdated/duplicate candidates "
+          f"({len(all_candidates)} found):")
+    print_table(["Name", "Version", "State", "Reason(s)"], candidate_rows(all_candidates))
+
+    if args.view:
+        combined = {p.key: p for p in enabled_inactive + all_candidates}
+        for pkg in sorted(combined.values(), key=lambda p: (p.name, package_version_key(p.version))):
+            print(f"\n{colors.bold('---')} {pkg.name} {pkg.version} {colors.bold('---')}")
+            print(f"  state:   {pkg.state}")
+            print(f"  reasons: {', '.join(pkg.reasons)}")
+            print(fetch_show(mkp_bin, pkg.name, pkg.version))
+
+
+def run_json(enabled_inactive, all_candidates, packages) -> int:
+    def dump(pkg: Package) -> dict:
+        return {
+            "name": pkg.name,
+            "version": pkg.version,
+            "title": pkg.title,
+            "author": pkg.author,
+            "req_version": pkg.req_version,
+            "until_version": pkg.until_version,
+            "files": pkg.files,
+            "state": pkg.state,
+            "reasons": pkg.reasons,
+        }
+
+    result = {
+        "total_installed": len(packages),
+        "enabled_inactive": [dump(p) for p in enabled_inactive],
+        "all_candidates": [dump(p) for p in all_candidates],
+    }
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def run_nagios(enabled_inactive, all_candidates) -> int:
+    combined = {p.key: p for p in enabled_inactive + all_candidates}
+    count = len(combined)
+    if count == 0:
+        print("OK - no outdated/duplicate MKPs found")
+        return 0
+    names = ", ".join(f"{p.name} {p.version}" for p in list(combined.values())[:10])
+    more = f" (+{count - 10} more)" if count > 10 else ""
+    print(f"WARNING - {count} outdated/duplicate MKP(s) found: {names}{more} | mkp_candidates={count}")
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\naborted.", file=sys.stderr)
+        sys.exit(130)

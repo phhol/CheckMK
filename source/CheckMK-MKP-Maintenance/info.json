@@ -1,0 +1,34 @@
+{
+  "author": "Christian Wirtz",
+  "description": "**Replaces and combines the former packages `mkp_cleanup` and `mkp_updates` (MKP Updates)** in one package. Keeps a site's extension packages (MKPs) current and tidy:\n\n- **mkp-update** (command line) finds newer versions of installed packages, downloads and verifies them, and installs them after asking, or automatically.\n- **MKP Updates** (special agent + check) reports the same as a Checkmk service: which packages have an update, which can't be checked.\n- **mkp-cleanup** (command line) finds outdated and duplicate package versions and disables or removes them.\n\n**Package selection:** both tools take include/exclude patterns (regex or glob) for the package name, author and Download-URL, and a package state (active, inactive, disabled). `mkp-update` can pin packages to a version or allow only patch/minor updates, and reads the same rules from a filter file - handy for cron jobs.\n\n**Local MKP repository:** put the MKPs your organization has tested and approved into a directory (file share, git repository) or onto an internal web server; `mkp-update` and the MKP Updates service use it, also on sites without internet access (`--offline`). Otherwise updates are looked up via each package's Download-URL (GitHub, GitLab, Gitea, any git server) or the Checkmk Exchange.\n\nRun the tools as the site user, e.g. via `omd su SITENAME`.\n\n**Upgrading from `mkp_cleanup` or `mkp_updates`:** Checkmk refuses to enable this package while one of them is still enabled. Run the `migrate-to-mkp-maintenance` script from the release once - rules, services, sources file and cron jobs keep working (see the README).\n\nI did not develop this MKP officially as an employee of Checkmk GmbH, but rather as a private individual.\n\nLocal BA patch: native result cache, enabled inventory filter and Git/Exchange resolver correction.\n\nBA patch 2: GitLab repository MKP resolution, package identity and compatibility verification, unified HTTP User-Agent.\n\nBA patch 3: GitHub multi-package repository and release asset resolution, package identity verification and SHA256 duplicate conflict detection.",
+  "download_url": "https://gitlab.thatsallmine.de/checkmk1/checkmk_mkp-maintenance",
+  "files": {
+    "bin": [
+      "mkp-cleanup",
+      "mkp-update"
+    ],
+    "cmk_addons_plugins": [
+      "mkp_updates/agent_based/mkp_updates.py",
+      "mkp_updates/checkman/mkp_updates",
+      "mkp_updates/graphing/mkp_updates.py",
+      "mkp_updates/lib/__init__.py",
+      "mkp_updates/lib/cli.py",
+      "mkp_updates/lib/http.py",
+      "mkp_updates/lib/mkpfile.py",
+      "mkp_updates/lib/packages.py",
+      "mkp_updates/lib/selection.py",
+      "mkp_updates/lib/sources.py",
+      "mkp_updates/lib/versions.py",
+      "mkp_updates/libexec/agent_mkp_updates",
+      "mkp_updates/rulesets/check_parameters.py",
+      "mkp_updates/rulesets/special_agent.py",
+      "mkp_updates/server_side_calls/special_agent.py"
+    ]
+  },
+  "name": "mkp_maintenance",
+  "title": "MKP maintenance: update check, updates and cleanup of extension packages",
+  "version": "1.1.1+ba.3",
+  "version.min_required": "2.4.0",
+  "version.packaged": "cmk-mkp-tool 3.0.0",
+  "version.usable_until": null
+}
