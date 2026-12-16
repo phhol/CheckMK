@@ -1,0 +1,22 @@
+{
+  "author": "Philipp H.",
+  "description": "Internal release candidate of the graphical MKP Update Manager.\n\nProvides package inventory, update review, native package actions, bulk operations, manual update checks, result reporting, sortable tables and package search.\n\nRequires the separately maintained MKP Maintenance backend by Christian Wirtz with the BA extensions.\n\nCurrently intended for the existing Checkmk Professional environment. Not approved for public distribution.\n\nRelease candidate 2 adds portable site configuration, native API compatibility guards, repository-aware transaction fingerprints, portable navigation and infrastructure self-update protection.",
+  "download_url": "",
+  "files": {
+    "lib": [
+      "python3/ba_mkp_manager.py",
+      "python3/ba_mkp_provisioning.py"
+    ],
+    "web": [
+      "plugins/pages/ba_mkp_manager.py",
+      "htdocs/js/ba_mkp_manager_navigation_v2.js",
+      "htdocs/js/ba_mkp_manager_tables.js"
+    ]
+  },
+  "name": "ba_mkp_manager",
+  "title": "BA MKP Update Manager",
+  "version": "1.0.0-rc.3",
+  "version.min_required": "2.5.0p23",
+  "version.packaged": "cmk-mkp-tool 3.0.0",
+  "version.usable_until": null
+}
